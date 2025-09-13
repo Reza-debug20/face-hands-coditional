@@ -1,0 +1,178 @@
+# -*- coding: utf-8 -*-
+"""
+Face + Hands detection Colab-ready
+Features:
+- Upload a video file (or supply path)
+- Detect face (MediaPipe Face Detection) and hands (MediaPipe Hands)
+- Two "hand conditions":
+    1) both_hands_up  -> both wrists above nose (rough)
+    2) thumbs_up      -> at least one hand shows thumb-up (heuristic)
+- Annotated output video saved as `output_annotated.mp4`
+- Works with videos from phone or laptop screenshots
+"""
+
+# 1) Install dependencies (run once in Colab)
+!pip install mediapipe opencv-python-headless==4.7.0.72 imageio ffmpeg-python --quiet
+
+# 2) Imports
+import cv2
+import mediapipe as mp
+import numpy as np
+from google.colab import files
+import os
+from IPython.display import HTML, display
+import imageio
+import tempfile
+from IPython.display import Video
+
+# 3) Upload helper
+print("Upload a video file (mp4, mov, avi). If you want to test quickly, upload a short clip.")
+uploaded = files.upload()
+if len(uploaded.keys()) == 0:
+    raise SystemExit("No file uploaded.")
+video_path = list(uploaded.keys())[0]
+print("Uploaded:", video_path)
+
+# 4) MediaPipe setup
+mp_face = mp.solutions.face_detection
+mp_hands = mp.solutions.hands
+mp_drawing = mp.solutions.drawing_utils
+mp_drawing_styles = mp.solutions.drawing_styles
+
+# 5) Helper functions for conditions
+def both_hands_up(hand_landmarks_list, face_bbox_y, image_h):
+    """
+    Simple heuristic:
+    - Use wrist landmark (0) y-coordinate (normalized) for each hand.
+    - Compare wrist y to nose/face y (face_bbox_y is y-center of face bbox normalized).
+    - Note: in pixel coordinates smaller y -> higher on image.
+    Return True if we have two hands and both wrists are above face center (i.e., wrist_y < face_y).
+    """
+    if len(hand_landmarks_list) < 2:
+        return False
+    wrists = []
+    for lm in hand_landmarks_list:
+        # landmark 0 is wrist
+        wrists.append(lm.landmark[0].y)  # normalized
+    # Convert face center to normalized (already normalized)
+    return all([w < face_bbox_y for w in wrists])
+
+def is_thumb_up_single(hand_landmarks, handedness='Right'):
+    """
+    Heuristic to detect thumb-up:
+    - Compare thumb tip vs thumb MCP and index MCP positions.
+    - If thumb tip is higher (smaller y) than thumb MCP and roughly to the side (x) relative to index,
+      and index finger is folded (tip lower than pip), we guess a thumbs-up.
+    This is heuristic and may not be perfect on all angles.
+    """
+    lm = hand_landmarks.landmark
+    # indices in MediaPipe hand landmarks
+    THUMB_TIP = 4
+    THUMB_MCP = 2
+    INDEX_TIP = 8
+    INDEX_PIP = 6
+    # check vertical relation
+    thumb_up = lm[THUMB_TIP].y < lm[THUMB_MCP].y - 0.02  # thumb tip higher than thumb mcp
+    # index folded
+    index_folded = lm[INDEX_TIP].y > lm[INDEX_PIP].y
+    return thumb_up and index_folded
+
+def thumbs_up(hand_landmarks_list, handedness_list):
+    # Return True if any hand satisfies thumb-up heuristic
+    for lm, hd in zip(hand_landmarks_list, handedness_list):
+        if is_thumb_up_single(lm, hd):
+            return True
+    return False
+
+# 6) Processing loop
+# Options: choose condition: 'both_hands_up' or 'thumbs_up'
+SELECTED_CONDITION = 'both_hands_up'  # <-- change here to 'thumbs_up' to switch
+
+cap = cv2.VideoCapture(video_path)
+width  = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+fps    = cap.get(cv2.CAP_PROP_FPS) or 25.0
+
+output_path = "output_annotated.mp4"
+fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+out = cv2.VideoWriter(output_path, fourcc, fps, (width, height))
+
+with mp_face.FaceDetection(model_selection=1, min_detection_confidence=0.5) as face_det, \
+     mp_hands.Hands(static_image_mode=False, max_num_hands=2, min_detection_confidence=0.5, min_tracking_confidence=0.5) as hands_proc:
+    frame_idx = 0
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        frame_idx += 1
+        image = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        image.flags.writeable = False
+
+        # face detection
+        face_results = face_det.process(image)
+        # hands detection
+        hands_results = hands_proc.process(image)
+
+        image.flags.writeable = True
+        image = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+
+        face_center_y = None
+        # draw face detections
+        if face_results and face_results.detections:
+            for detection in face_results.detections:
+                bbox = detection.location_data.relative_bounding_box
+                x = int(bbox.xmin * width)
+                y = int(bbox.ymin * height)
+                w = int(bbox.width * width)
+                h = int(bbox.height * height)
+                # draw rect
+                cv2.rectangle(image, (x,y), (x+w, y+h), (0,255,0), 2)
+                # approximate center y (normalized)
+                face_center_y = (bbox.ymin + bbox.height/2)  # normalized (0..1)
+
+        # process hands: draw landmarks and save list
+        hand_landmarks_list = []
+        handedness_list = []
+        if hands_results and hands_results.multi_hand_landmarks:
+            for idx, hand_landmarks in enumerate(hands_results.multi_hand_landmarks):
+                mp_drawing.draw_landmarks(
+                    image, hand_landmarks, mp_hands.HAND_CONNECTIONS,
+                    mp_drawing_styles.get_default_hand_landmarks_style(),
+                    mp_drawing_styles.get_default_hand_connections_style())
+                hand_landmarks_list.append(hand_landmarks)
+            # get handedness labels if available
+            if hands_results.multi_handedness:
+                for hd in hands_results.multi_handedness:
+                    handedness_list.append(hd.classification[0].label)
+
+        # Evaluate selected condition
+        condition_met = False
+        if SELECTED_CONDITION == 'both_hands_up':
+            if face_center_y is not None:
+                condition_met = both_hands_up(hand_landmarks_list, face_center_y, height)
+        elif SELECTED_CONDITION == 'thumbs_up':
+            condition_met = thumbs_up(hand_landmarks_list, handedness_list)
+        else:
+            condition_met = False
+
+        # Overlay status text
+        status_text = f"Condition: {SELECTED_CONDITION} -> {'OK' if condition_met else 'NO'}"
+        color = (0,255,0) if condition_met else (0,0,255)
+        cv2.putText(image, status_text, (10,30), cv2.FONT_HERSHEY_SIMPLEX, 0.9, color, 2)
+
+        # optionally draw wrist circles for debugging
+        for lm in hand_landmarks_list:
+            wrist = lm.landmark[0]
+            cx = int(wrist.x * width)
+            cy = int(wrist.y * height)
+            cv2.circle(image, (cx,cy), 6, (255,0,0), -1)
+
+        out.write(image)
+
+cap.release()
+out.release()
+print("Saved annotated video to:", output_path)
+
+# 7) Show output inline and provide download link
+display(Video(output_path, embed=True, width=640))
+files.download(output_path)
